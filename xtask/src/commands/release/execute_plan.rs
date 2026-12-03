@@ -13,11 +13,12 @@ use crate::{
         prepare_first_release,
         release::{
             plan::{
+                INCOMPATIBLE_FROZEN_NOTE,
                 PackagePlan,
                 Plan,
-                StaleDependency,
+                PlanWarnings,
                 format_stale_dependency_warnings,
-                print_stale_dependency_warnings,
+                print_plan_warnings,
                 validate_plan,
             },
             registry::RegistrySnapshot,
@@ -106,7 +107,7 @@ pub fn execute_plan(workspace: &Path, args: ApplyPlanArgs) -> Result<()> {
     // bumps get tweaked), so run every planner gate against the recomputed
     // versions before touching any files.
     let warnings = validate_plan(workspace, &plan.packages)?;
-    print_stale_dependency_warnings(&warnings);
+    print_plan_warnings(&warnings);
 
     // Must run before the apply loop: `update_package` finalizes Unreleased into
     // the new version section, so fragments added after would land in the wrong
@@ -479,20 +480,27 @@ fn compile_test_coverage_section(workspace: &Path) -> String {
 fn build_pr_body(
     plan: &Plan,
     release_plan_str: &str,
-    warnings: &[StaleDependency],
+    warnings: &PlanWarnings,
     coverage_section: &str,
 ) -> String {
     let packages = format_package_list(plan);
 
-    let stale_section = if warnings.is_empty() {
+    let mut stale_section = if warnings.incompatible_frozen.is_empty() {
         String::new()
     } else {
         format!(
-            "\n### Stale-dependency warnings\n\nThese in-repo dependencies have commits since \
-             their last release. The registry check decides whether this release needs them:\n\n{}\n",
-            format_stale_dependency_warnings(warnings).join("\n")
+            "\n### Incompatible frozen crates\n\n{INCOMPATIBLE_FROZEN_NOTE}\n\n{}\n",
+            warnings.incompatible_frozen.join("\n")
         )
     };
+
+    if !warnings.stale.is_empty() {
+        stale_section.push_str(&format!(
+            "\n### Stale-dependency warnings\n\nThese in-repo dependencies have commits since \
+             their last release. The registry check decides whether this release needs them:\n\n{}\n",
+            format_stale_dependency_warnings(&warnings.stale).join("\n")
+        ));
+    }
 
     let mut body = format!(
         r#"This pull request prepares the following packages for release:
@@ -537,7 +545,7 @@ fn open_pull_request(
     manual_pull_request: bool,
     release_plan_str: &str,
     release_plan: &Plan,
-    warnings: &[StaleDependency],
+    warnings: &PlanWarnings,
     coverage_section: &str,
 ) -> Result<()> {
     let body = build_pr_body(release_plan, release_plan_str, warnings, coverage_section);

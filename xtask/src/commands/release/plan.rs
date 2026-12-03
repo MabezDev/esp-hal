@@ -43,9 +43,9 @@ pub struct PlanArgs {
     ///
     /// The plan always starts from the full set of published packages; this only
     /// removes the named packages, plus any dependency that becomes private to
-    /// the excluded set. If what remains is inconsistent (a frozen crate would
-    /// pull an incompatible version of a released crate), planning fails and
-    /// names the conflict.
+    /// the excluded set. Excluded crates whose published versions cannot be
+    /// used with this release are listed as warnings, in the plan output and
+    /// in the release PR.
     #[arg(long, value_enum)]
     exclude: Vec<Package>,
 }
@@ -372,7 +372,7 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
     // Refuse a plan that is wrong on paper (published requirements, manifest
     // drift) and surface stale-dependency warnings before writing the file.
     let warnings = validate_plan(workspace, &plan_packages)?;
-    print_stale_dependency_warnings(&warnings);
+    print_plan_warnings(&warnings);
 
     // Report which chips each compile-test project covers. Report-only: a gap here
     // never blocks the plan (it surfaces at build time instead).
@@ -750,6 +750,15 @@ pub struct StaleDependency {
     pub commits: usize,
 }
 
+/// The non-blocking findings of [`validate_plan`].
+#[derive(Debug, Default)]
+pub struct PlanWarnings {
+    pub stale: Vec<StaleDependency>,
+    /// Frozen crates whose published manifests reject a planned version, one
+    /// formatted line each.
+    pub incompatible_frozen: Vec<String>,
+}
+
 /// Newest non-pre-release `{package}-v*` tag on `tree_version`'s major.minor
 /// line. Backport patches (1.2.2 vs tree 1.2.0) are what users resolve; the
 /// working-tree version's own tag can lag that line.
@@ -781,8 +790,7 @@ fn newest_patch_tag(
 }
 
 /// Run every planner gate against a finalized set of plan packages, refusing a
-/// plan that is wrong on paper and returning the non-blocking stale-dependency
-/// warnings.
+/// plan that is wrong on paper and returning the non-blocking warnings.
 ///
 /// A frozen crate (published, not in the plan, not a standalone-project
 /// collection) is read from its tags, never the working tree, which
@@ -790,7 +798,7 @@ fn newest_patch_tag(
 /// come from the newest patch on its line, which is what users resolve; drift is
 /// measured against the tag of the working-tree version, since a backport
 /// branch's manifest changes are not unreleased work on this branch.
-pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<Vec<StaleDependency>> {
+pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<PlanWarnings> {
     let in_plan = packages.iter().map(|p| p.package).collect::<HashSet<_>>();
     let releasing = packages
         .iter()
@@ -826,14 +834,10 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<Vec<S
         }
     }
 
-    let violations = release_closure_violations(&frozen_reqs, &releasing);
-    ensure!(
-        violations.is_empty(),
-        "The release plan is refused: the following frozen crates' published manifests reject a \
-         planned version. Add the named crate(s) to the plan so their requirements are raised, \
-         or remove the crate(s) they conflict with.\n{}",
-        violations.join("\n")
-    );
+    // Not an error: the published manifests never change, so their users keep
+    // resolving the old versions. They only cannot combine the frozen crate
+    // with this release until it is released too.
+    let incompatible_frozen = release_closure_violations(&frozen_reqs, &releasing);
 
     ensure!(
         drift_errors.is_empty(),
@@ -876,7 +880,10 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<Vec<S
     }
 
     let plan_crates = packages.iter().map(|p| p.package).collect::<Vec<_>>();
-    Ok(stale_dependency_warnings(&plan_crates, &deps_of, &stale))
+    Ok(PlanWarnings {
+        stale: stale_dependency_warnings(&plan_crates, &deps_of, &stale),
+        incompatible_frozen,
+    })
 }
 
 /// Pure core of the stale-dependency warning: pair each plan crate with its
@@ -995,12 +1002,20 @@ fn print_compile_test_coverage(workspace: &Path) {
 }
 
 /// Print stale-dependency warnings to stdout, grouped by plan crate.
-pub fn print_stale_dependency_warnings(warnings: &[StaleDependency]) {
-    if warnings.is_empty() {
+pub fn print_plan_warnings(warnings: &PlanWarnings) {
+    if !warnings.incompatible_frozen.is_empty() {
+        println!("\nIncompatible frozen crates:");
+        for line in &warnings.incompatible_frozen {
+            println!("{line}");
+        }
+        println!("{INCOMPATIBLE_FROZEN_NOTE}");
+    }
+
+    if warnings.stale.is_empty() {
         return;
     }
     println!("\nStale-dependency warnings:");
-    for line in format_stale_dependency_warnings(warnings) {
+    for line in format_stale_dependency_warnings(&warnings.stale) {
         println!("{line}");
     }
     println!(
@@ -1008,6 +1023,9 @@ pub fn print_stale_dependency_warnings(warnings: &[StaleDependency]) {
          whether the release needs them."
     );
 }
+
+pub const INCOMPATIBLE_FROZEN_NOTE: &str = "These crates are not part of this release, and their \
+     published versions cannot be used together with it until they are released too.";
 
 /// Format stale-dependency warnings as lines grouped under each plan crate, for
 /// both the plan output and the PR body.
