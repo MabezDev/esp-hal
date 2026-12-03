@@ -60,6 +60,10 @@ pub struct PackagePlan {
     pub tag_name: String,
     /// The version bump that will be applied to the package.
     pub bump: VersionBump,
+    /// The package has never been released. It ships at `current_version`
+    /// and `bump` must stay empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_release: bool,
     /// Public items stable now but not in the API baseline. `None` if the
     /// package is not semver-checked. `execute-plan` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,12 +215,15 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
     // Resolve the changed/unchanged status of every package up front so a
     // missing release tag surfaces as an error here rather than being swallowed
     // by the lazy callback below.
+    let registry = RegistrySnapshot::fetch(sorted.iter().copied())?;
     let mut changed_status = HashMap::new();
+    let mut first_releases = HashSet::new();
     for package in sorted.iter().copied() {
-        changed_status.insert(
-            package,
-            package_changed_since_last_release(workspace, package)?,
-        );
+        let status = release_status(workspace, package, &registry)?;
+        if status == ReleaseStatus::FirstRelease {
+            first_releases.insert(package);
+        }
+        changed_status.insert(package, status != ReleaseStatus::Unchanged);
     }
 
     let changed = collect_changed_packages(
@@ -229,7 +236,8 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
     for package in sorted.iter().copied() {
         let mut newly_stable = None;
         let amount = if changed[&package] {
-            let mut amount = if package.is_semver_checked() {
+            // A first release has no API baseline to diff against.
+            let mut amount = if package.is_semver_checked() && !first_releases.contains(&package) {
                 newly_stable = Some(new_stable_api::newly_stable(
                     workspace, package, &all_chips,
                 )?);
@@ -291,6 +299,23 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
             bump.map(|b| {
                 let current_version = package_tomls[&package].package_version();
 
+                if first_releases.contains(&package) {
+                    return PackagePlan {
+                        package,
+                        semver_checked: package.is_semver_checked(),
+                        tag_name: package.tag(&current_version),
+                        new_version: current_version.clone(),
+                        current_version,
+                        bump: VersionBump {
+                            base: None,
+                            pre: None,
+                        },
+                        first_release: true,
+                        new_stable_api: None,
+                        new_stable_api_unchecked_chips: BTreeSet::new(),
+                    };
+                }
+
                 let bump = if !current_version.pre.is_empty() {
                     // Package is already in a pre-release cycle - continue it
                     // on the same base. Hand-edit the plan to start a new
@@ -332,6 +357,7 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
                     new_version,
                     tag_name,
                     bump,
+                    first_release: false,
                     new_stable_api,
                     new_stable_api_unchecked_chips: unchecked_chips.unwrap_or_default(),
                 }
@@ -359,7 +385,6 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
         packages: plan_packages,
     };
 
-    let registry = RegistrySnapshot::fetch(plan.packages.iter().map(|step| step.package))?;
     resolve_reserved_versions(&mut plan.packages, &registry)?;
 
     log::debug!("Writing release plan to {}", plan_path.display());
@@ -378,6 +403,9 @@ pub fn plan(workspace: &Path, args: PlanArgs) -> Result<()> {
 // This plan may also contain packages that do not need to be released. Please review them
 // in case the release was triggered by commits that only included non-relevant changes. These
 // packages can be removed from the plan.
+//
+// Packages marked `"first_release": true` have never been released and ship at their current
+// version, so leave their bump empty.
 //
 // You don't need to change versions and tag names. The plan will be updated when applying the
 // release plan. The release plan will then be added to the release PR and will be used to
@@ -512,22 +540,44 @@ pub fn ensure_main_branch(allow_non_main: bool) -> Result<(String, Option<Backpo
     Ok((current_branch, backport))
 }
 
-fn package_changed_since_last_release(workspace: &Path, package: Package) -> Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseStatus {
+    Unchanged,
+    Changed,
+    FirstRelease,
+}
+
+fn release_status(
+    workspace: &Path,
+    package: Package,
+    registry: &RegistrySnapshot,
+) -> Result<ReleaseStatus> {
     let toml = CargoToml::new(workspace, package)?;
 
     let last_version: semver::Version = toml.package_version();
     let last_tag = package.tag(&last_version);
 
-    ensure!(
-        crate::git::ref_exists(workspace, &last_tag)?,
-        "Cannot determine whether {package} changed since its last release: the tag {last_tag} \
-         does not exist. Every published package must be tagged at its current version."
-    );
+    if !crate::git::ref_exists(workspace, &last_tag)? {
+        ensure!(
+            !registry.is_published(package),
+            "Cannot determine whether {package} changed since its last release: the tag \
+             {last_tag} does not exist. Every published package must be tagged at its current \
+             version."
+        );
+        println!(
+            "{package} has never been released; planning its first release at {last_version}."
+        );
+        return Ok(ReleaseStatus::FirstRelease);
+    }
 
     let commits = commits_since_tag(workspace, &toml.package_path(), &last_tag);
     log::trace!("{package}: {commits} commits since last release");
 
-    Ok(commits > 0)
+    Ok(if commits > 0 {
+        ReleaseStatus::Changed
+    } else {
+        ReleaseStatus::Unchanged
+    })
 }
 
 fn commits_since_tag(workspace: &Path, package_path: &Path, tag: &str) -> usize {
@@ -999,12 +1049,18 @@ pub(super) fn generate_changelog_draft(workspace: &Path, plan: &Plan) -> Vec<std
 
     // Use the oldest last-release tag as the baseline so we don't miss entries
     // for packages that were last released earlier than others.
-    let since_ref = plan
+    let Some(since_ref) = plan
         .packages
         .iter()
+        .filter(|pkg| !pkg.first_release)
         .map(|pkg| pkg.package.tag(&pkg.current_version))
         .min_by_key(|tag| tag_commit_timestamp(workspace, tag))
-        .expect("packages is non-empty");
+    else {
+        log::warn!(
+            "Only first releases are planned, so there is no tag to collect changelog entries from."
+        );
+        return vec![];
+    };
 
     // Map crate name → PackagePlan for quick lookup.
     let pkg_by_crate: HashMap<String, &PackagePlan> = plan
@@ -1326,6 +1382,7 @@ mod tests {
             tag_name: package.tag(&new_version),
             new_version,
             bump,
+            first_release: false,
             new_stable_api: None,
             new_stable_api_unchecked_chips: BTreeSet::new(),
         }

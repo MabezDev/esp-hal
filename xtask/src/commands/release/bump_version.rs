@@ -141,6 +141,16 @@ pub fn update_package(
     Ok(new_version)
 }
 
+/// Prepare a package's first release, which ships at its current version.
+pub fn prepare_first_release(package: &mut CargoToml, dry_run: bool) -> Result<semver::Version> {
+    check_crate_before_bumping(package)?;
+    let version = package.package_version();
+    finalize_changelog(package, &version, dry_run)?;
+    finalize_placeholders(package, &version, dry_run)?;
+
+    Ok(version)
+}
+
 fn check_crate_before_bumping(manifest: &mut CargoToml) -> Result<()> {
     // Collect errors into a vector to preserve order.
     let mut errors = Vec::new();

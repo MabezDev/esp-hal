@@ -10,6 +10,7 @@ use crate::{
         VersionBump,
         checker::generate_baseline,
         do_version_bump,
+        prepare_first_release,
         release::{
             plan::{
                 PackagePlan,
@@ -147,13 +148,17 @@ pub fn execute_plan(workspace: &Path, args: ApplyPlanArgs) -> Result<()> {
             )
         })?;
 
-        let new_version = update_package(
-            &mut package,
-            &step.bump,
-            &registry,
-            !args.no_dry_run,
-            skip_dependent_rewrites,
-        )?;
+        let new_version = if step.first_release {
+            prepare_first_release(&mut package, !args.no_dry_run)?
+        } else {
+            update_package(
+                &mut package,
+                &step.bump,
+                &registry,
+                !args.no_dry_run,
+                skip_dependent_rewrites,
+            )?
+        };
 
         step.tag_name = package.package.tag(&new_version);
         step.new_version = new_version;
@@ -246,6 +251,25 @@ fn recompute_and_validate_package(
     step: &mut PackagePlan,
 ) -> Result<Preflight> {
     let current = package.package_version();
+
+    if step.first_release {
+        ensure!(
+            step.bump.base.is_none() && step.bump.pre.is_none(),
+            "{} is a first release and ships at its current version; remove its bump, or set \
+             `first_release` to false to bump it.",
+            step.package
+        );
+        ensure!(
+            current == step.current_version,
+            "The manifest version of {} is {current}, but the plan's current_version is {}. \
+             Re-run `cargo xrelease plan`.",
+            step.package,
+            step.current_version
+        );
+        step.new_version = current;
+        step.tag_name = step.package.tag(&step.new_version);
+        return Ok(Preflight::Bump);
+    }
 
     let new_version = do_version_bump(&step.current_version, &step.bump).with_context(|| {
         format!(
@@ -766,7 +790,54 @@ pub(crate) fn comparison_url(base: &str, url: &str, branch_name: &str) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::Package;
+
+    fn first_release_step(bump: VersionBump) -> (CargoToml, PackagePlan) {
+        let manifest = CargoToml::from_str(
+            Path::new("."),
+            Package::EspLog,
+            "[package]\nname = \"esp-log\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let version = semver::Version::new(0, 1, 0);
+        let step = PackagePlan {
+            package: Package::EspLog,
+            semver_checked: false,
+            current_version: version.clone(),
+            new_version: version.clone(),
+            tag_name: Package::EspLog.tag(&version),
+            bump,
+            first_release: true,
+            new_stable_api: None,
+            new_stable_api_unchecked_chips: BTreeSet::new(),
+        };
+        (manifest, step)
+    }
+
+    #[test]
+    fn a_first_release_keeps_its_version() {
+        let (manifest, mut step) = first_release_step(VersionBump {
+            base: None,
+            pre: None,
+        });
+
+        assert!(matches!(
+            recompute_and_validate_package(&manifest, &mut step).unwrap(),
+            Preflight::Bump
+        ));
+        assert_eq!(step.new_version, semver::Version::new(0, 1, 0));
+        assert_eq!(step.tag_name, "esp-log-v0.1.0");
+    }
+
+    #[test]
+    fn a_first_release_with_a_bump_is_refused() {
+        let (manifest, mut step) = first_release_step(VersionBump::minor());
+
+        assert!(recompute_and_validate_package(&manifest, &mut step).is_err());
+    }
 
     #[test]
     fn extract_url() {

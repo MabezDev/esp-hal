@@ -127,6 +127,13 @@ impl Changelog {
         version: &semver::Version,
         timestamp: jiff::Timestamp,
     ) {
+        // A first release keeps its version, so a re-run of `execute-plan` must
+        // not finalize it a second time.
+        let version_heading = format!("v{version}");
+        if self.entries.iter().any(|e| e.version == version_heading) {
+            return;
+        }
+
         // Find the entry for the version
         let Some(unreleased_entry) = self.entries.iter_mut().find(|e| e.version == "Unreleased")
         else {
@@ -623,6 +630,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ";
 
         pretty_assertions::assert_eq!(changelog.to_string(), expected);
+    }
+
+    #[test]
+    fn test_finalize_twice_at_the_same_version_is_a_no_op() {
+        let mut changelog = Changelog::parse(
+            "## [Unreleased]
+
+### Added
+
+- First release (#10)
+",
+        )
+        .unwrap();
+
+        let version = semver::Version::new(0, 1, 0);
+        let timestamp = "2025-11-05 08:36-04".parse().unwrap();
+        changelog.finalize(Package::EspLog, &version, timestamp);
+        let once = changelog.to_string();
+        changelog.finalize(Package::EspLog, &version, timestamp);
+
+        pretty_assertions::assert_eq!(changelog.to_string(), once);
     }
 
     #[test]

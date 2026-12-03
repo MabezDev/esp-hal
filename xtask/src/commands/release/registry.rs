@@ -90,6 +90,11 @@ impl RegistrySnapshot {
         })
     }
 
+    /// Whether crates.io has seen any version of this package.
+    pub fn is_published(&self, package: Package) -> bool {
+        self.taken.contains_key(&package)
+    }
+
     /// Whether crates.io has seen this exact number. Yanked releases stay in
     /// the index and keep their number reserved forever.
     fn is_taken(&self, package: Package, version: &semver::Version) -> bool {
