@@ -757,6 +757,9 @@ pub struct PlanWarnings {
     /// Frozen crates whose published manifests reject a planned version, one
     /// formatted line each.
     pub incompatible_frozen: Vec<String>,
+    /// Frozen crates whose working-tree dependencies differ from their release
+    /// tag, one formatted block each.
+    pub drifted_frozen: Vec<String>,
 }
 
 /// Newest non-pre-release `{package}-v*` tag on `tree_version`'s major.minor
@@ -806,7 +809,7 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<PlanW
         .collect::<HashMap<_, _>>();
 
     let mut frozen_reqs: HashMap<Package, Vec<(Package, String)>> = HashMap::new();
-    let mut drift_errors = Vec::new();
+    let mut drifted_frozen = Vec::new();
     for pkg in Package::iter().filter(|p| p.is_published() && !p.contains_standalone_projects()) {
         if in_plan.contains(&pkg) {
             continue;
@@ -830,7 +833,7 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<PlanW
         let tree_deps = tree.dependency_requirements();
         let tag_deps = at_tree_tag.dependency_requirements();
         if tree_deps != tag_deps {
-            drift_errors.push(format_manifest_drift(pkg, &tree_tag, &tree_deps, &tag_deps));
+            drifted_frozen.push(format_manifest_drift(pkg, &tree_tag, &tree_deps, &tag_deps));
         }
     }
 
@@ -838,14 +841,6 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<PlanW
     // resolving the old versions. They only cannot combine the frozen crate
     // with this release until it is released too.
     let incompatible_frozen = release_closure_violations(&frozen_reqs, &releasing);
-
-    ensure!(
-        drift_errors.is_empty(),
-        "The release plan is refused: the following frozen crates' working-tree manifests differ \
-         from their release tags. A frozen crate must match what was published; add each listed \
-         crate to the plan so the change is released.\n\n{}",
-        drift_errors.join("\n\n")
-    );
 
     // Non-blocking: a plan crate depending on a frozen in-repo crate with
     // commits since its tag. The registry check decides if they are needed.
@@ -883,6 +878,7 @@ pub fn validate_plan(workspace: &Path, packages: &[PackagePlan]) -> Result<PlanW
     Ok(PlanWarnings {
         stale: stale_dependency_warnings(&plan_crates, &deps_of, &stale),
         incompatible_frozen,
+        drifted_frozen,
     })
 }
 
@@ -1011,6 +1007,12 @@ pub fn print_plan_warnings(warnings: &PlanWarnings) {
         println!("{INCOMPATIBLE_FROZEN_NOTE}");
     }
 
+    if !warnings.drifted_frozen.is_empty() {
+        println!("\nDrifted frozen crates:");
+        println!("{}", warnings.drifted_frozen.join("\n\n"));
+        println!("{DRIFTED_FROZEN_NOTE}");
+    }
+
     if warnings.stale.is_empty() {
         return;
     }
@@ -1026,6 +1028,9 @@ pub fn print_plan_warnings(warnings: &PlanWarnings) {
 
 pub const INCOMPATIBLE_FROZEN_NOTE: &str = "These crates are not part of this release, and their \
      published versions cannot be used together with it until they are released too.";
+
+pub const DRIFTED_FROZEN_NOTE: &str = "These crates are not part of this release, but their \
+     dependencies changed since they were published. The changes ship when they are released.";
 
 /// Format stale-dependency warnings as lines grouped under each plan crate, for
 /// both the plan output and the PR body.

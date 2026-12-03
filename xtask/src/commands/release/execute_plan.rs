@@ -13,6 +13,7 @@ use crate::{
         prepare_first_release,
         release::{
             plan::{
+                DRIFTED_FROZEN_NOTE,
                 INCOMPATIBLE_FROZEN_NOTE,
                 PackagePlan,
                 Plan,
@@ -493,6 +494,13 @@ fn build_pr_body(
             warnings.incompatible_frozen.join("\n")
         )
     };
+
+    if !warnings.drifted_frozen.is_empty() {
+        stale_section.push_str(&format!(
+            "\n### Drifted frozen crates\n\n{DRIFTED_FROZEN_NOTE}\n\n```\n{}\n```\n",
+            warnings.drifted_frozen.join("\n\n")
+        ));
+    }
 
     if !warnings.stale.is_empty() {
         stale_section.push_str(&format!(
