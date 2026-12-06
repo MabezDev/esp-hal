@@ -216,7 +216,16 @@ jobs:
           components: ""
           alias: "true"
 
-      - name: Install cargo-docs-rs
-        run: cargo install cargo-docs-rs --locked
-      - name: Run cargo-docs-rs
-        run: cd esp-hal && cargo docs-rs
+      - name: Run cargo rustdoc
+        env:
+          DOCS_RS: "1"
+        run: |
+          cd esp-hal && cargo rustdoc \
+            -Zunstable-options \
+            -Zrustdoc-map \
+            -Zrustdoc-scrape-examples \
+            --lib \
+            --features esp32c6,unstable \
+            --target riscv32imac-unknown-none-elf \
+            --config 'build.rustdocflags=["-Zunstable-options", "--cfg=docsrs", "--extern-html-root-takes-precedence"]' \
+            --config 'doc.extern-map.registries.crates-io="https://docs.rs"'
