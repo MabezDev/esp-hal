@@ -28,6 +28,8 @@ pub mod detect;
 pub mod documentation;
 pub mod firmware;
 pub mod git;
+#[cfg(feature = "release")]
+pub mod github;
 pub mod metadata;
 pub mod pr_changelog;
 pub mod resolve;

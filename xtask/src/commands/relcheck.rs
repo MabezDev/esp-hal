@@ -11,7 +11,13 @@ use semver::{Comparator, Op, Version, VersionReq};
 use strum::IntoEnumIterator;
 use toml_edit::Table;
 
-use crate::{Package, cargo::CargoToml, commands::release::plan::Plan, windows_safe_path};
+use crate::{
+    Package,
+    cargo::CargoToml,
+    commands::release::plan::Plan,
+    github::GitHub,
+    windows_safe_path,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum RelCheckCmds {
@@ -58,21 +64,21 @@ fn download_release_plan() -> Result<()> {
     };
 
     let repo = std::env::var("GITHUB_REPOSITORY").unwrap_or_else(|_| crate::UPSTREAM_REPO.into());
-    let output = Command::new("gh")
-        .args(["pr", "view", &pr.to_string()])
-        .args(["--repo", &repo, "--json", "body", "-q", ".body"])
-        .output()
-        .context("Failed to run `gh pr view`")?;
-    ensure!(
-        output.status.success(),
-        "`gh pr view {pr}` failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let body = String::from_utf8_lossy(&output.stdout);
-    let plan = extract_jsonc_block(&body)
-        .with_context(|| format!("PR #{pr} body has no jsonc release-plan block"))?;
+    let plan = fetch_release_plan(&GitHub::from_env()?, &repo, pr)?;
     std::fs::write("release_plan.jsonc", plan).context("Failed to write release_plan.jsonc")
+}
+
+fn fetch_release_plan(github: &GitHub, repo: &str, pr: u64) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct PullRequest {
+        body: Option<String>,
+    }
+
+    let pull: PullRequest = github
+        .get(&format!("repos/{repo}/pulls/{pr}"))
+        .with_context(|| format!("Failed to fetch PR #{pr} from {repo}"))?;
+    extract_jsonc_block(pull.body.as_deref().unwrap_or_default())
+        .with_context(|| format!("PR #{pr} body has no jsonc release-plan block"))
 }
 
 /// The PR number from a `refs/pull/<n>/merge` ref, if `git_ref` is one.
