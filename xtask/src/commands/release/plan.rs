@@ -21,7 +21,7 @@ use crate::{
         checker::min_package_update,
         do_version_bump,
         release::{
-            changelog_preview,
+            changelog_preview::{self, Harvest},
             new_stable_api,
             new_stable_api::NewStableItem,
             registry::RegistrySnapshot,
@@ -1059,80 +1059,77 @@ pub fn format_stale_dependency_warnings(warnings: &[StaleDependency]) -> Vec<Str
     lines
 }
 
-/// Merge PR changelog and migration guide entries from recently-merged PRs
-/// directly into each package's `CHANGELOG.md` and `MIGRATING-*.md` files.
+/// Collect the PR changelog and migration guide entries for the packages in `plan`.
 ///
-/// Returns the paths of files that were modified. Returns an empty list if the
-/// `gh` CLI is unavailable, no entries were found, or any other non-fatal
-/// problem occurred.
-pub(super) fn generate_changelog_draft(workspace: &Path, plan: &Plan) -> Vec<std::path::PathBuf> {
-    if plan.packages.is_empty() {
-        return vec![];
+/// Fails if any PR cannot be fetched or parsed: a release must not go out with
+/// a partial changelog.
+pub(super) fn collect_changelog_draft(workspace: &Path, plan: &Plan) -> Result<Harvest> {
+    // Each crate takes entries from PRs merged after its own last release, so
+    // nothing an earlier release already shipped is listed again. First releases
+    // have no tag and take every entry since the oldest one.
+    let mut crates = HashMap::new();
+    let mut oldest: Option<(i64, String)> = None;
+    for pkg in &plan.packages {
+        if pkg.first_release {
+            crates.insert(pkg.package.to_string(), None);
+            continue;
+        }
+        let tag = pkg.package.tag(&pkg.current_version);
+        let released = tag_commit_timestamp(workspace, &tag)?;
+        crates.insert(pkg.package.to_string(), Some(released));
+        if oldest.as_ref().is_none_or(|(t, _)| released < *t) {
+            oldest = Some((released, tag));
+        }
     }
 
-    // Use the oldest last-release tag as the baseline so we don't miss entries
-    // for packages that were last released earlier than others.
-    let Some(since_ref) = plan
-        .packages
-        .iter()
-        .filter(|pkg| !pkg.first_release)
-        .map(|pkg| pkg.package.tag(&pkg.current_version))
-        .min_by_key(|tag| tag_commit_timestamp(workspace, tag))
-    else {
+    let Some((_, since_ref)) = oldest else {
         log::warn!(
             "Only first releases are planned, so there is no tag to collect changelog entries from."
         );
-        return vec![];
+        return Ok(Harvest::default());
     };
 
-    // Map crate name → PackagePlan for quick lookup.
+    // Restrict the harvest to PRs merged into the branch this release is cut
+    // from (`main`, or a backport branch like `esp-hal-1.1.x`). Without this,
+    // backport PRs would leak into the next `main` release and every `main` PR
+    // would leak into a patch release.
+    changelog_preview::collect_changelogs(
+        workspace,
+        &since_ref,
+        &plan.base,
+        changelog_preview::Scope::Release(&crates),
+    )
+}
+
+/// Write the entries of `harvest` into the `CHANGELOG.md` and `MIGRATING-*.md`
+/// files of the packages in `plan`, and return the files that changed.
+pub(super) fn write_changelog_draft(
+    workspace: &Path,
+    plan: &Plan,
+    harvest: &Harvest,
+) -> Result<Vec<std::path::PathBuf>> {
     let pkg_by_crate: HashMap<String, &PackagePlan> = plan
         .packages
         .iter()
         .map(|pkg| (pkg.package.to_string(), pkg))
         .collect();
 
-    // Restrict the harvest to PRs merged into the branch this release is cut
-    // from (`main`, or a backport branch like `esp-hal-1.1.x`). Without this,
-    // backport PRs would leak into the next `main` release and every `main` PR
-    // would leak into a patch release.
-    let (changelogs, migrations) =
-        match changelog_preview::collect_changelogs(workspace, &since_ref, 500, &plan.base) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("Could not collect changelog entries: {e}");
-                return vec![];
-            }
-        };
-
     let mut modified: Vec<std::path::PathBuf> = Vec::new();
 
-    // Merge changelog entries into each package's CHANGELOG.md.
-    for (crate_name, new_entries) in &changelogs {
-        let Some(_pkg) = pkg_by_crate.get(crate_name) else {
-            continue;
-        };
-        if new_entries.format_unreleased().is_none() {
+    for (crate_name, new_entries) in &harvest.changelogs {
+        if !pkg_by_crate.contains_key(crate_name) || new_entries.format_unreleased().is_none() {
             continue;
         }
 
         let changelog_path = workspace.join(crate_name).join("CHANGELOG.md");
         let changelog_path = crate::windows_safe_path(&changelog_path);
-
-        let written = match std::fs::write(&changelog_path, new_entries.to_string()) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("Could not write {}: {e}", changelog_path.display());
-                false
-            }
-        };
-        if written {
-            modified.push(changelog_path);
-        }
+        std::fs::write(&changelog_path, new_entries.to_string())
+            .with_context(|| format!("Could not write {}", changelog_path.display()))?;
+        modified.push(changelog_path);
     }
 
     // Append migration guide entries to each package's active MIGRATING-*.md.
-    for (crate_name, entries) in &migrations {
+    for (crate_name, entries) in &harvest.migrations {
         let Some(pkg) = pkg_by_crate.get(crate_name) else {
             continue;
         };
@@ -1154,16 +1151,10 @@ pub(super) fn generate_changelog_draft(workspace: &Path, plan: &Plan) -> Vec<std
             continue;
         }
 
-        let mut content = match std::fs::read_to_string(&migration_path) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("Could not read {}: {e}", migration_path.display());
-                continue;
-            }
-        };
+        let mut content = std::fs::read_to_string(&migration_path)
+            .with_context(|| format!("Could not read {}", migration_path.display()))?;
 
         // Append each entry's guide text under its area heading.
-        let mut appended = false;
         for (area, _pr, guide) in entries {
             if !content.ends_with('\n') {
                 content.push('\n');
@@ -1174,30 +1165,34 @@ pub(super) fn generate_changelog_draft(workspace: &Path, plan: &Plan) -> Vec<std
             }
             content.push_str(guide.trim_end());
             content.push('\n');
-            appended = true;
         }
 
-        if appended {
-            match std::fs::write(&migration_path, &content) {
-                Ok(()) => modified.push(migration_path),
-                Err(e) => log::warn!("Could not write {}: {e}", migration_path.display()),
-            }
+        if !entries.is_empty() {
+            std::fs::write(&migration_path, &content)
+                .with_context(|| format!("Could not write {}", migration_path.display()))?;
+            modified.push(migration_path);
         }
     }
 
-    modified
+    Ok(modified)
 }
 
-/// Return the UNIX commit timestamp for `tag`, or `0` if unknown.
-fn tag_commit_timestamp(workspace: &Path, tag: &str) -> i64 {
-    Command::new("git")
+/// Return the UNIX commit timestamp for `tag`.
+fn tag_commit_timestamp(workspace: &Path, tag: &str) -> Result<i64> {
+    let output = Command::new("git")
         .args(["log", "-1", "--format=%ct", tag])
         .current_dir(workspace)
         .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(0)
+        .context("Failed to run `git log`")?;
+    ensure!(
+        output.status.success(),
+        "Tag `{tag}` not found. Fetch the tags from upstream and try again: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .with_context(|| format!("Unexpected `git log` output for tag `{tag}`"))
 }
 
 fn topological_sort(dep_graph: &HashMap<Package, Vec<Package>>) -> Vec<Package> {

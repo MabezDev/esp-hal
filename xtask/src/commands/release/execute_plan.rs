@@ -12,15 +12,18 @@ use crate::{
         do_version_bump,
         prepare_first_release,
         release::{
+            changelog_preview::Harvest,
             plan::{
                 DRIFTED_FROZEN_NOTE,
                 INCOMPATIBLE_FROZEN_NOTE,
                 PackagePlan,
                 Plan,
                 PlanWarnings,
+                collect_changelog_draft,
                 format_stale_dependency_warnings,
                 print_plan_warnings,
                 validate_plan,
+                write_changelog_draft,
             },
             registry::RegistrySnapshot,
         },
@@ -110,24 +113,23 @@ pub fn execute_plan(workspace: &Path, args: ApplyPlanArgs) -> Result<()> {
     let warnings = validate_plan(workspace, &plan.packages)?;
     print_plan_warnings(&warnings);
 
+    // Collected in dry runs too, and before any file changes, so a failed harvest
+    // stops the release instead of opening a release PR with empty changelogs.
+    let harvest = collect_changelog_draft(workspace, &plan)
+        .context("Failed to collect changelog entries from merged PR descriptions")?;
+    print_harvest_summary(&plan, &harvest);
+
     // Must run before the apply loop: `update_package` finalizes Unreleased into
     // the new version section, so fragments added after would land in the wrong
     // (new, empty) Unreleased.
     if args.no_dry_run {
-        let modified = crate::commands::release::plan::generate_changelog_draft(workspace, &plan);
-        if modified.is_empty() {
-            println!(
-                "Note: No changelog entries were merged. Run \
-                `cargo xtask release changelog-preview` manually if needed."
-            );
-        } else {
-            println!("Merged changelog entries into the following files:");
-            for path in &modified {
-                println!("  {}", path.display());
-            }
+        let modified = write_changelog_draft(workspace, &plan, &harvest)?;
+        println!("Merged changelog entries into the following files:");
+        for path in &modified {
+            println!("  {}", path.display());
         }
     } else {
-        println!("Dry run: would merge PR changelog entries into CHANGELOG.md / MIGRATING-*.md");
+        println!("Dry run: would merge the entries above into CHANGELOG.md / MIGRATING-*.md");
     }
 
     // The bumps are re-derived here, so they are re-checked against the index
@@ -239,6 +241,25 @@ enum Preflight {
     /// The package is already at the planned new version, so there is nothing
     /// to do (e.g. `execute-plan` is being re-run). Skip it.
     AlreadyReleased,
+}
+
+/// Print how many PR entries each planned package gets, so an empty or short
+/// changelog is visible before the release PR is opened.
+fn print_harvest_summary(plan: &Plan, harvest: &Harvest) {
+    println!("Changelog entries collected from merged PRs:");
+    for step in &plan.packages {
+        let name = step.package.to_string();
+        let entries = harvest.entry_counts.get(&name).copied().unwrap_or(0);
+        let migrations = harvest.migrations.get(&name).map_or(0, Vec::len);
+        let note = if step.first_release {
+            " (first release)"
+        } else if entries == 0 {
+            " (none, check the merged PRs)"
+        } else {
+            ""
+        };
+        println!("  {name}: {entries} changelog, {migrations} migration{note}");
+    }
 }
 
 /// Recompute a package's `new_version`/`tag_name` from its `bump`, validate it
