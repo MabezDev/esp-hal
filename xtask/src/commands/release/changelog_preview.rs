@@ -59,7 +59,7 @@ fn ref_to_baseline(workspace: &Path, git_ref: &str) -> Result<Baseline> {
     Ok(Baseline { date, unix })
 }
 
-use crate::UPSTREAM_REPO;
+use crate::{UPSTREAM_REPO, github::GitHub};
 
 /// Arguments for the `release changelog-preview` subcommand.
 #[derive(Debug, Args)]
@@ -100,7 +100,7 @@ pub(crate) type MigrationEntries = BTreeMap<String, Vec<(Option<String>, u64, St
 /// (`main` for regular releases, the backport branch for patch releases) so
 /// changelogs cannot leak across release lines.
 ///
-/// Requires the `gh` CLI to be installed and authenticated.
+/// Reads from the GitHub API, authenticated with `GITHUB_TOKEN` when it is set.
 pub(crate) fn collect_changelogs(
     workspace: &Path,
     since_ref: &str,
@@ -267,14 +267,29 @@ fn load_changelog(workspace: &Path, crate_name: &str) -> Result<Option<Changelog
 // ---------------------------------------------------------------------------
 // GitHub / git helpers
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct GhPr {
     number: u64,
-    #[serde(default)]
     body: String,
     /// RFC 3339 merge timestamp from GitHub (e.g. `2024-01-15T10:30:00Z`).
-    #[serde(rename = "mergedAt", default)]
     merged_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResults {
+    items: Vec<SearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchItem {
+    number: u64,
+    body: Option<String>,
+    pull_request: Option<SearchPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchPullRequest {
+    merged_at: Option<String>,
 }
 
 /// Return the most recent tag reachable from `HEAD`.
@@ -295,43 +310,61 @@ fn latest_tag(workspace: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Fetch merged PRs from GitHub using the `gh` CLI.
+/// Fetch up to `limit` merged PRs, newest first, from the GitHub search API.
 ///
 /// `since_date` is a `YYYY-MM-DD` string used with `merged:>=` (inclusive) as
 /// a coarse server-side filter. The caller is responsible for precise
-/// client-side filtering using the exact `mergedAt` timestamp.
+/// client-side filtering using the exact `merged_at` timestamp.
 ///
 /// `base` is applied as a `base:<branch>` qualifier so only PRs merged into
 /// that branch are returned, keeping backport and `main` changelogs separate.
 fn list_merged_prs(since_date: &str, limit: u32, base: &str) -> Result<Vec<GhPr>> {
+    // The search API serves at most 100 results per page.
+    const PAGE_SIZE: u32 = 100;
+
     let search = merged_pr_query(since_date, base);
+    let github = GitHub::new()?;
 
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--repo",
-            UPSTREAM_REPO,
-            "--state",
-            "merged",
-            "--search",
-            &search,
-            "--limit",
-            &limit.to_string(),
-            "--json",
-            "number,body,mergedAt",
-        ])
-        .output()
-        .context("`gh pr list` failed. Is the GitHub CLI installed and authenticated?")?;
+    let mut prs = Vec::new();
+    let mut page = 1;
+    while prs.len() < limit as usize {
+        let per_page = PAGE_SIZE.min(limit - prs.len() as u32);
+        let results: SearchResults = github
+            .get(
+                "/search/issues",
+                &[
+                    ("q", search.as_str()),
+                    ("sort", "created"),
+                    ("order", "desc"),
+                    ("per_page", &PAGE_SIZE.to_string()),
+                    ("page", &page.to_string()),
+                ],
+            )
+            .context("Searching merged PRs failed")?;
+        let page_len = results.items.len();
 
-    if !output.status.success() {
-        bail!(
-            "`gh pr list` failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+        prs.extend(
+            results
+                .items
+                .into_iter()
+                .take(per_page as usize)
+                .map(|item| GhPr {
+                    number: item.number,
+                    body: item.body.unwrap_or_default(),
+                    merged_at: item
+                        .pull_request
+                        .and_then(|pr| pr.merged_at)
+                        .unwrap_or_default(),
+                }),
         );
+
+        if page_len < PAGE_SIZE as usize {
+            break;
+        }
+        page += 1;
     }
 
-    serde_json::from_slice(&output.stdout).context("Failed to parse `gh pr list` output")
+    Ok(prs)
 }
 
 /// Build the GitHub search query used to list merged PRs for the harvest.

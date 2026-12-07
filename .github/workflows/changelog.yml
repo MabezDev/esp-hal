@@ -45,4 +45,4 @@ jobs:
       - name: Check PR changelog
         run: cargo xtask check-pr-changelog --pr ${{ github.event.pull_request.number }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -210,7 +210,7 @@ You can validate your PR description locally before pushing:
 # Pipe the body directly:
 echo "# Changelog\n\n## esp-hal\n\n- Added: Something." | cargo xtask check-pr-changelog
 
-# Or validate an open PR by number (requires the `gh` CLI):
+# Or validate an open PR by number (sends `GITHUB_TOKEN` to the GitHub API when it is set):
 cargo xtask check-pr-changelog --pr 1234
 ```
 

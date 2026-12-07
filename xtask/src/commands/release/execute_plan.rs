@@ -2,9 +2,12 @@ use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use strum::IntoEnumIterator;
 
 use crate::{
+    UPSTREAM_REPO,
     cargo::CargoToml,
     commands::{
         VersionBump,
@@ -24,6 +27,7 @@ use crate::{
         update_package,
     },
     git::{current_branch, ensure_workspace_clean, get_remote_name_for},
+    github::{self, GitHub},
     metadata::Chip,
 };
 
@@ -426,7 +430,6 @@ fn commit_message(plan: &Plan) -> String {
     format!("{subject}\n\n{body}\n")
 }
 
-const UPSTREAM_REPO: &str = "esp-rs/esp-hal";
 // `manual-changelog` exempts the PR from the direct-CHANGELOG-edit check (the release
 // tooling writes the changelog wholesale). `release:docs` gates the docs build.
 // `merge-freeze-exempt` lets the PR through the merge queue during a release freeze; it is a
@@ -526,29 +529,23 @@ fn open_pull_request(
         return Ok(());
     }
 
-    if manual_pull_request || !gh_available() {
+    if manual_pull_request || github::token().is_none() {
         if !manual_pull_request {
-            log::warn!("`gh` CLI not available — falling back to manual PR instructions");
+            log::warn!(
+                "`{}` not set - falling back to manual PR instructions",
+                github::TOKEN_VAR
+            );
         }
         return print_manual_instructions(branch, release_plan, &body);
     }
 
-    let pr_number = upsert_pull_request(branch, release_plan, &body)?;
+    let github = GitHub::new()?;
+    let pr_number = upsert_pull_request(&github, branch, release_plan, &body)?;
 
     println!(
         "Release PR ready: https://github.com/{UPSTREAM_REPO}/pull/{pr_number} — review and merge to continue."
     );
     Ok(())
-}
-
-fn gh_available() -> bool {
-    Command::new("gh")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 fn head_spec(upstream_url: &str, branch_name: &str) -> Result<String> {
@@ -563,169 +560,123 @@ fn head_spec(upstream_url: &str, branch_name: &str) -> Result<String> {
     }
 }
 
-/// Spawn `gh` with `args`, feed `stdin_data` to its stdin, and return the raw
-/// output. A non-zero exit is *not* treated as an error here so callers can
-/// inspect stderr (e.g. to detect "a pull request already exists"). Callers
-/// that only care about success should use [`gh_stdin`].
-fn gh_run(args: &[&str], stdin_data: &str) -> Result<std::process::Output> {
-    use std::io::Write;
-
-    let mut child = Command::new("gh")
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("Failed to spawn `gh {}`", args.join(" ")))?;
-
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin piped")
-        .write_all(stdin_data.as_bytes())
-        .context("Failed to write stdin to gh")?;
-
-    child
-        .wait_with_output()
-        .with_context(|| format!("`gh {}` failed", args.join(" ")))
+#[derive(Debug, Deserialize)]
+struct PullRequest {
+    number: u64,
+    head: PullRequestHead,
 }
 
-fn gh_stdin(args: &[&str], stdin_data: &str) -> Result<String> {
-    let out = gh_run(args, stdin_data)?;
-    if !out.status.success() {
-        bail!(
-            "`gh {}` failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+#[derive(Debug, Deserialize)]
+struct PullRequestHead {
+    #[serde(rename = "ref")]
+    branch: String,
 }
 
-fn find_existing_pr(branch_name: &str) -> Result<Option<u64>> {
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--repo",
-            UPSTREAM_REPO,
-            "--head",
-        ])
-        .arg(branch_name)
-        .args(["--json", "number"])
-        .output()
-        .context("`gh pr list` failed")?;
-    if !output.status.success() {
-        bail!(
-            "`gh pr list` failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("Failed to parse `gh pr list` output")?;
-    Ok(value
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|o| o.get("number"))
-        .and_then(|n| n.as_u64()))
+/// The open PR whose head branch is `branch_name`, from any fork.
+fn find_existing_pr(github: &GitHub, branch_name: &str) -> Result<Option<u64>> {
+    let prs: Vec<PullRequest> = github
+        .get_all(
+            &format!("/repos/{UPSTREAM_REPO}/pulls"),
+            &[("state", "open")],
+        )
+        .context("Listing open PRs failed")?;
+    Ok(prs
+        .into_iter()
+        .find(|pr| pr.head.branch == branch_name)
+        .map(|pr| pr.number))
 }
 
-/// Extract the numeric PR id from any text containing a `.../pull/<n>` URL.
-///
-/// Works for both the URL `gh pr create` prints on success and the
-/// "...already exists: <url>" message it prints on failure. A `/pull/new/...`
-/// URL (as produced by `git push`) has no number and yields `None`.
-fn parse_pr_number(text: &str) -> Option<u64> {
-    let start = text.rfind("/pull/")? + "/pull/".len();
-    let digits: String = text[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+/// The open PR from `head`, given as `owner:branch` or as a branch of the upstream repository.
+fn find_pr_by_head(github: &GitHub, head: &str) -> Result<Option<u64>> {
+    let head = if head.contains(':') {
+        head.to_string()
+    } else {
+        let owner = UPSTREAM_REPO.split('/').next().unwrap_or_default();
+        format!("{owner}:{head}")
+    };
+    let prs: Vec<PullRequest> = github
+        .get(
+            &format!("/repos/{UPSTREAM_REPO}/pulls"),
+            &[("state", "open"), ("head", head.as_str())],
+        )
+        .with_context(|| format!("Looking up the open PR from `{head}` failed"))?;
+    Ok(prs.first().map(|pr| pr.number))
 }
 
 /// Update the title and body of an existing release PR, leaving labels and
 /// reviewers untouched.
-fn edit_release_pr(number: u64, title: &str, body: &str) -> Result<()> {
-    let number = number.to_string();
-    gh_stdin(
-        &[
-            "pr",
-            "edit",
-            &number,
-            "--repo",
-            UPSTREAM_REPO,
-            "--title",
-            title,
-            "--body-file",
-            "-",
-        ],
-        body,
+fn edit_release_pr(github: &GitHub, number: u64, title: &str, body: &str) -> Result<()> {
+    let response = github.send_json(
+        Method::PATCH,
+        &format!("/repos/{UPSTREAM_REPO}/pulls/{number}"),
+        &serde_json::json!({ "title": title, "body": body }),
     )?;
+    github::ensure_success(response, &format!("Updating PR #{number} failed"))?;
     Ok(())
 }
 
-fn upsert_pull_request(branch: &Branch, plan: &Plan, body: &str) -> Result<u64> {
+fn upsert_pull_request(github: &GitHub, branch: &Branch, plan: &Plan, body: &str) -> Result<u64> {
     let title = release_subject(plan);
 
     // Reuse an existing open release PR when we can find one, so re-running the
     // release edits the same PR instead of opening (and re-labelling) another.
-    if let Some(num) = find_existing_pr(&branch.name)? {
+    if let Some(num) = find_existing_pr(github, &branch.name)? {
         log::info!("Updating existing release PR #{num}");
-        edit_release_pr(num, &title, body)?;
+        edit_release_pr(github, num, &title, body)?;
         return Ok(num);
     }
 
     let head = head_spec(&branch.upstream, &branch.name)?;
     log::info!("Creating release PR (head: {head}, base: {})", plan.base);
-    let mut args: Vec<&str> = vec![
-        "pr",
-        "create",
-        "--repo",
-        UPSTREAM_REPO,
-        "--base",
-        &plan.base,
-        "--head",
-        &head,
-        "--title",
-        &title,
-    ];
-    // Labels are applied only when the PR is first created. A maintainer may
-    // later remove one to skip its optional CI check, so the edit path above
-    // deliberately never re-applies them.
-    for l in PR_LABELS {
-        args.push("--label");
-        args.push(l);
-    }
-    args.push("--body-file");
-    args.push("-");
+    let response = github.send_json(
+        Method::POST,
+        &format!("/repos/{UPSTREAM_REPO}/pulls"),
+        &serde_json::json!({
+            "title": title,
+            "head": head,
+            "base": plan.base,
+            "body": body,
+        }),
+    )?;
 
-    let out = gh_run(&args, body)?;
-    if out.status.success() {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return parse_pr_number(&stdout).with_context(|| {
-            format!("Failed to parse PR number from `gh pr create` output: {stdout}")
-        });
+    if response.status().is_success() {
+        let pr: PullRequest = response
+            .json()
+            .context("Failed to parse the created PR from the GitHub API response")?;
+        let number = pr.number;
+        // Labels are applied only when the PR is first created. A maintainer may
+        // later remove one to skip its optional CI check, so the edit path above
+        // deliberately never re-applies them.
+        let response = github.send_json(
+            Method::POST,
+            &format!("/repos/{UPSTREAM_REPO}/issues/{number}/labels"),
+            &serde_json::json!({ "labels": PR_LABELS }),
+        )?;
+        github::ensure_success(
+            response,
+            &format!("Release PR #{number} was created, but adding its labels failed"),
+        )?;
+        return Ok(number);
     }
 
     // GitHub's PR listing lags for a moment after the branch is pushed, so
     // `find_existing_pr` can miss a PR that actually exists and we land here on
-    // a re-run. `gh pr create` then fails with "a pull request ... already
-    // exists: <url>". Recover by editing that PR instead of bailing: letting
-    // `gh pr create` run a second time is what re-applied every release label
-    // and re-requested reviews, showing up as duplicated PR timeline entries.
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("already exists")
-        && let Some(num) = parse_pr_number(&stderr)
+    // a re-run. Creating the PR then fails with "A pull request already exists".
+    // Recover by editing that PR instead of bailing: creating it a second time
+    // is what re-applied every release label and re-requested reviews, showing
+    // up as duplicated PR timeline entries.
+    let status = response.status();
+    let message = github::error_message(response);
+    if status == StatusCode::UNPROCESSABLE_ENTITY
+        && message.contains("already exists")
+        && let Some(num) = find_pr_by_head(github, &head)?
     {
         log::info!("Release PR #{num} already exists - updating it instead of opening a duplicate");
-        edit_release_pr(num, &title, body)?;
+        edit_release_pr(github, num, &title, body)?;
         return Ok(num);
     }
 
-    bail!("`gh pr create` failed: {stderr}");
+    bail!("Creating the release PR failed: {status}: {message}");
 }
 
 fn print_manual_instructions(branch: &Branch, plan: &Plan, body: &str) -> Result<()> {
@@ -788,29 +739,6 @@ branch 'foo' set up to track 'origin/foo'.
 
         let url = extract_url_from_push(message);
         assert_eq!(url, "https://github.com/bugadani/esp-hal/pull/new/foo");
-    }
-
-    #[test]
-    fn parse_pr_number_from_create_and_already_exists() {
-        // `gh pr create` success: bare PR URL on stdout.
-        assert_eq!(
-            parse_pr_number("https://github.com/esp-rs/esp-hal/pull/1234\n"),
-            Some(1234)
-        );
-
-        // `gh pr create` failure when the PR already exists: the number must be
-        // recovered from the message so we can edit instead of duplicating.
-        let stderr = "a pull request for branch \"release-branch-t9telr\" into branch \"main\" \
-             already exists:\nhttps://github.com/esp-rs/esp-hal/pull/6190\n";
-        assert_eq!(parse_pr_number(stderr), Some(6190));
-
-        // A `/pull/new/<branch>` URL (from `git push`) carries no PR number.
-        assert_eq!(
-            parse_pr_number("https://github.com/esp-rs/esp-hal/pull/new/release-branch-x"),
-            None
-        );
-
-        assert_eq!(parse_pr_number("no pull url here"), None);
     }
 
     #[test]

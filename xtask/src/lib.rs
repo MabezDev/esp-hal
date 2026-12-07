@@ -28,11 +28,12 @@ pub mod detect;
 pub mod documentation;
 pub mod firmware;
 pub mod git;
+pub mod github;
 pub mod metadata;
 pub mod pr_changelog;
 pub mod resolve;
 
-/// GitHub repository used for all `gh` CLI calls.
+/// GitHub repository used for all GitHub API calls.
 pub const UPSTREAM_REPO: &str = "esp-rs/esp-hal";
 pub mod radio_hil_runner;
 

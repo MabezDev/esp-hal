@@ -58,19 +58,12 @@ fn download_release_plan() -> Result<()> {
     };
 
     let repo = std::env::var("GITHUB_REPOSITORY").unwrap_or_else(|_| crate::UPSTREAM_REPO.into());
-    let output = Command::new("gh")
-        .args(["pr", "view", &pr.to_string()])
-        .args(["--repo", &repo, "--json", "body", "-q", ".body"])
-        .output()
-        .context("Failed to run `gh pr view`")?;
-    ensure!(
-        output.status.success(),
-        "`gh pr view {pr}` failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let pr_info: serde_json::Value = crate::github::GitHub::new()?
+        .get(&format!("/repos/{repo}/pulls/{pr}"), &[])
+        .with_context(|| format!("Fetching PR #{pr} failed"))?;
 
-    let body = String::from_utf8_lossy(&output.stdout);
-    let plan = extract_jsonc_block(&body)
+    let body = pr_info["body"].as_str().unwrap_or_default();
+    let plan = extract_jsonc_block(body)
         .with_context(|| format!("PR #{pr} body has no jsonc release-plan block"))?;
     std::fs::write("release_plan.jsonc", plan).context("Failed to write release_plan.jsonc")
 }

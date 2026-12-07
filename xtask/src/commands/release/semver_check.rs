@@ -243,7 +243,7 @@ pub mod checker {
                             "Attempting to download from GitHub release asset: {asset_name}"
                         );
                         let repo = std::env::var("GITHUB_REPOSITORY")
-                            .unwrap_or_else(|_| "esp-rs/esp-hal".to_string());
+                            .unwrap_or_else(|_| crate::UPSTREAM_REPO.to_string());
                         if try_download_from_release(&package_path, asset_name, &repo)? {
                             log::info!(
                                 "Successfully downloaded baselines from release asset {asset_name}"
@@ -297,66 +297,55 @@ pub mod checker {
         Ok(())
     }
 
+    /// The contents of the asset named `asset` of the release tagged `tag` in `repo`.
+    fn download_release_asset(repo: &str, tag: &str, asset: &str) -> anyhow::Result<Vec<u8>> {
+        #[derive(serde::Deserialize)]
+        struct Release {
+            assets: Vec<Asset>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Asset {
+            name: String,
+            url: String,
+        }
+
+        let github = crate::github::GitHub::new()?;
+        let release: Release = github.get(&format!("/repos/{repo}/releases/tags/{tag}"), &[])?;
+        let asset = release
+            .assets
+            .into_iter()
+            .find(|a| a.name == asset)
+            .ok_or_else(|| anyhow::anyhow!("release `{tag}` in {repo} has no asset `{asset}`"))?;
+        github.download(&asset.url, "application/octet-stream")
+    }
+
     /// Try to download baselines from the `api-baselines` GitHub release
     fn try_download_from_release(
         package_path: &PathBuf,
         asset_name: &str,
         repo: &str,
     ) -> anyhow::Result<bool> {
-        use std::{io::Cursor, process::Command};
+        use std::io::Cursor;
 
         use zip::ZipArchive;
-
-        // Check if GitHub CLI is available
-        let gh_check = Command::new("gh").arg("--version").output();
-        if gh_check.is_err() {
-            log::error!("GitHub CLI (gh) not available, skipping release asset download");
-            return Ok(false);
-        }
 
         // Download the baseline ZIP from the `api-baselines` GitHub release
         log::info!("Attempting to download release asset: {asset_name} from {repo}");
 
-        let download = Command::new("gh")
-            .args([
-                "release",
-                "download",
-                "api-baselines",
-                "--repo",
-                repo,
-                "--pattern",
-                &format!("{asset_name}.zip"),
-                "--output",
-                "-",
-            ])
-            .output();
-
-        let result = match download {
-            Ok(result) => result,
+        let zip = match download_release_asset(repo, "api-baselines", &format!("{asset_name}.zip"))
+        {
+            Ok(zip) => zip,
             Err(e) => {
-                log::error!(
-                    "Error invoking gh release download for {}: {}",
-                    asset_name,
-                    e
-                );
+                log::error!("Failed to download release asset {asset_name}.zip: {e:#}");
                 return Ok(false);
             }
         };
 
-        if !result.status.success() {
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            log::error!(
-                "Failed to download release asset {}.zip. stderr: {}",
-                asset_name,
-                stderr
-            );
-            return Ok(false);
-        }
-
         let baseline_dir = package_path.join("api-baseline");
         std::fs::create_dir_all(&baseline_dir)?;
 
-        let mut archive = match ZipArchive::new(Cursor::new(&result.stdout)) {
+        let mut archive = match ZipArchive::new(Cursor::new(&zip)) {
             Ok(arc) => arc,
             Err(e) => {
                 log::error!("Failed to open ZIP archive for {}: {}", asset_name, e);

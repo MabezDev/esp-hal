@@ -990,7 +990,7 @@ pub fn format_stale_dependency_warnings(warnings: &[StaleDependency]) -> Vec<Str
 /// directly into each package's `CHANGELOG.md` and `MIGRATING-*.md` files.
 ///
 /// Returns the paths of files that were modified. Returns an empty list if the
-/// `gh` CLI is unavailable, no entries were found, or any other non-fatal
+/// GitHub API is unreachable, no entries were found, or any other non-fatal
 /// problem occurred.
 pub(super) fn generate_changelog_draft(workspace: &Path, plan: &Plan) -> Vec<std::path::PathBuf> {
     if plan.packages.is_empty() {

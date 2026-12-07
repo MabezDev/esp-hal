@@ -72,7 +72,7 @@ pub enum Release {
     /// Preview the changelog that would result from PRs merged since a given ref.
     ///
     /// Fetches merged pull requests from GitHub and renders changelog/migration-guide
-    /// entries from their descriptions. Requires the `gh` CLI.
+    /// entries from their descriptions. Sends `GITHUB_TOKEN` to the GitHub API when it is set.
     ChangelogPreview(ChangelogPreviewArgs),
     /// Bump the version of the specified package(s).
     ///

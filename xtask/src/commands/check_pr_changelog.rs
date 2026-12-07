@@ -1,10 +1,11 @@
-use std::{collections::HashSet, io::Read as _, path::Path, process::Command};
+use std::{collections::HashSet, io::Read as _, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
     UPSTREAM_REPO,
+    github::GitHub,
     pr_changelog::{PrChangelog, PrSection, validate},
 };
 
@@ -235,11 +236,17 @@ fn is_changelog_exempt(path: &Path) -> bool {
 // ---------------------------------------------------------------------------
 // GitHub API types
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct PrInfo {
     body: String,
     labels: Vec<Label>,
     files: Vec<GhFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequest {
+    body: Option<String>,
+    labels: Vec<Label>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,30 +262,25 @@ impl PartialEq<str> for Label {
 
 #[derive(Debug, Deserialize)]
 struct GhFile {
+    #[serde(rename = "filename")]
     path: String,
 }
 
-/// Use the `gh` CLI to fetch the body, labels, and changed files of a PR.
+/// Fetch the body, labels, and changed files of a PR from the GitHub API.
 fn fetch_pr_info(pr_number: u64) -> Result<PrInfo> {
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "view",
-            &pr_number.to_string(),
-            "--repo",
-            UPSTREAM_REPO,
-            "--json",
-            "body,labels,files",
-        ])
-        .output()
-        .context("Failed to invoke `gh`. Is the GitHub CLI installed and authenticated?")?;
+    let github = GitHub::new()?;
+    let path = format!("/repos/{UPSTREAM_REPO}/pulls/{pr_number}");
 
-    if !output.status.success() {
-        bail!(
-            "`gh pr view` failed for PR #{pr_number}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let pr: PullRequest = github
+        .get(&path, &[])
+        .with_context(|| format!("Fetching PR #{pr_number} failed"))?;
+    let files: Vec<GhFile> = github
+        .get_all(&format!("{path}/files"), &[])
+        .with_context(|| format!("Fetching the changed files of PR #{pr_number} failed"))?;
 
-    serde_json::from_slice(&output.stdout).context("Failed to parse `gh pr view` output")
+    Ok(PrInfo {
+        body: pr.body.unwrap_or_default(),
+        labels: pr.labels,
+        files,
+    })
 }

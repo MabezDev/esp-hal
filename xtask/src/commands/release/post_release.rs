@@ -5,7 +5,12 @@ use clap::Args;
 use semver::Version;
 
 use super::{PLACEHOLDER, Plan, execute_plan::make_git_changes};
-use crate::{commands::comparison_url, git::get_remote_name_for};
+use crate::{
+    UPSTREAM_REPO,
+    commands::comparison_url,
+    git::get_remote_name_for,
+    github::{self, GitHub},
+};
 
 /// Arguments for performing post-release tasks.
 #[derive(Debug, Args)]
@@ -298,11 +303,14 @@ fn run_baseline_workflow(plan: &Plan) -> Result<()> {
         return Ok(());
     }
 
-    // Check if GitHub CLI is available
-    if Command::new("gh").arg("--version").output().is_err() {
-        log::error!("GitHub CLI (gh) not available. Skipping workflow dispatch.");
+    if github::token().is_none() {
+        log::error!(
+            "`{}` not set. Skipping workflow dispatch.",
+            github::TOKEN_VAR
+        );
         return Ok(());
     }
+    let github = GitHub::new()?;
 
     log::info!("Triggering API Baseline Generation workflow...");
 
@@ -312,29 +320,24 @@ fn run_baseline_workflow(plan: &Plan) -> Result<()> {
             package_name, tag_name
         );
 
-        // Use a main branch for `-r` so the workflow file with the expected inputs is used;
+        // Dispatch on `main` so the workflow file with the expected inputs is used;
         // the target tag is passed via `tag_name` input for checkout.
-        let status = Command::new("gh")
-            .arg("workflow")
-            .arg("run")
-            .arg("api-baseline-generation.yml")
-            .arg("-R")
-            .arg("esp-rs/esp-hal")
-            .arg("-r")
-            .arg("main")
-            .arg("-f")
-            .arg(format!("package_name={}", package_name))
-            .arg("-f")
-            .arg(format!("tag_name={}", tag_name))
-            .status()
-            .context("Failed to run gh workflow")?;
-
-        if !status.success() {
-            anyhow::bail!(
-                "gh workflow run failed for package `{}` — manual trigger required",
-                package_name
-            );
-        }
+        let response = github.send_json(
+            reqwest::Method::POST,
+            &format!(
+                "/repos/{UPSTREAM_REPO}/actions/workflows/api-baseline-generation.yml/dispatches"
+            ),
+            &serde_json::json!({
+                "ref": "main",
+                "inputs": { "package_name": package_name, "tag_name": tag_name },
+            }),
+        )?;
+        github::ensure_success(
+            response,
+            &format!(
+                "Workflow dispatch failed for package `{package_name}` - manual trigger required"
+            ),
+        )?;
     }
 
     log::info!("All workflows triggered successfully.");
