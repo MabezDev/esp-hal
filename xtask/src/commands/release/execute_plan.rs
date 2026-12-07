@@ -21,6 +21,7 @@ use crate::{
                 PlanWarnings,
                 collect_changelog_draft,
                 format_stale_dependency_warnings,
+                migration_guides,
                 print_plan_warnings,
                 validate_plan,
                 write_changelog_draft,
@@ -118,12 +119,25 @@ pub fn execute_plan(workspace: &Path, args: ApplyPlanArgs) -> Result<()> {
     let harvest = collect_changelog_draft(workspace, &plan)
         .context("Failed to collect changelog entries from merged PR descriptions")?;
     print_harvest_summary(&plan, &harvest);
+    let guides = migration_guides(workspace, &plan, &harvest);
+    for guide in guides.iter().filter(|guide| !guide.exists) {
+        let action = if args.no_dry_run {
+            "Creating"
+        } else {
+            "Dry run: would create"
+        };
+        println!(
+            "{action} migration guide {} (entries: {})",
+            guide.path.display(),
+            harvest.migrations[&guide.crate_name].len()
+        );
+    }
 
     // Must run before the apply loop: `update_package` finalizes Unreleased into
     // the new version section, so fragments added after would land in the wrong
     // (new, empty) Unreleased.
     if args.no_dry_run {
-        let modified = write_changelog_draft(workspace, &plan, &harvest)?;
+        let modified = write_changelog_draft(workspace, &plan, &harvest, &guides)?;
         println!("Merged changelog entries into the following files:");
         for path in &modified {
             println!("  {}", path.display());

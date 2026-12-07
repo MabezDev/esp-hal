@@ -17,6 +17,7 @@ use crate::{
     Version,
     cargo::CargoToml,
     commands::{
+        PLACEHOLDER,
         VersionBump,
         checker::min_package_update,
         do_version_bump,
@@ -1101,23 +1102,77 @@ pub(super) fn collect_changelog_draft(workspace: &Path, plan: &Plan) -> Result<H
     )
 }
 
+/// The migration guide that a planned package's migration entries go to.
+pub(super) struct MigrationGuide {
+    pub crate_name: String,
+    pub path: std::path::PathBuf,
+    /// The version the guide migrates from: the current version, patch zeroed.
+    pub from: semver::Version,
+    /// `false` if the guide does not exist yet and is created for these entries.
+    pub exists: bool,
+}
+
+/// The active migration guide of each planned package that has migration
+/// entries in `harvest`.
+pub(super) fn migration_guides(
+    workspace: &Path,
+    plan: &Plan,
+    harvest: &Harvest,
+) -> Vec<MigrationGuide> {
+    let mut guides = Vec::new();
+    for pkg in &plan.packages {
+        let crate_name = pkg.package.to_string();
+        let Some(entries) = harvest.migrations.get(&crate_name) else {
+            continue;
+        };
+        if pkg.first_release || pkg.bump.base == Some(Version::Patch) {
+            log::warn!(
+                "Dropping {} migration guide entries for {crate_name}: a first or patch release \
+                 has no migration guide.",
+                entries.len()
+            );
+            continue;
+        }
+
+        // Named after the current major.minor version (zeroed patch). `post_release`
+        // creates it after the previous release, but only for packages that already
+        // had a guide, so a package's first migration entries create it here.
+        let mut from = pkg.current_version.clone();
+        from.patch = 0;
+        from.pre = semver::Prerelease::EMPTY;
+        let path = workspace
+            .join(&crate_name)
+            .join(format!("MIGRATING-{}.{}.0.md", from.major, from.minor));
+        let path = crate::windows_safe_path(&path);
+        guides.push(MigrationGuide {
+            crate_name,
+            exists: path.exists(),
+            path,
+            from,
+        });
+    }
+    guides
+}
+
 /// Write the entries of `harvest` into the `CHANGELOG.md` and `MIGRATING-*.md`
-/// files of the packages in `plan`, and return the files that changed.
+/// files of the packages in `plan`, creating the migration guides in `guides`
+/// that do not exist yet, and return the files that changed.
 pub(super) fn write_changelog_draft(
     workspace: &Path,
     plan: &Plan,
     harvest: &Harvest,
+    guides: &[MigrationGuide],
 ) -> Result<Vec<std::path::PathBuf>> {
-    let pkg_by_crate: HashMap<String, &PackagePlan> = plan
+    let planned: HashSet<String> = plan
         .packages
         .iter()
-        .map(|pkg| (pkg.package.to_string(), pkg))
+        .map(|pkg| pkg.package.to_string())
         .collect();
 
     let mut modified: Vec<std::path::PathBuf> = Vec::new();
 
     for (crate_name, new_entries) in &harvest.changelogs {
-        if !pkg_by_crate.contains_key(crate_name) || new_entries.format_unreleased().is_none() {
+        if !planned.contains(crate_name) || new_entries.format_unreleased().is_none() {
             continue;
         }
 
@@ -1128,34 +1183,20 @@ pub(super) fn write_changelog_draft(
         modified.push(changelog_path);
     }
 
-    // Append migration guide entries to each package's active MIGRATING-*.md.
-    for (crate_name, entries) in &harvest.migrations {
-        let Some(pkg) = pkg_by_crate.get(crate_name) else {
-            continue;
+    for guide in guides {
+        let entries = &harvest.migrations[&guide.crate_name];
+
+        // The same title `post_release` writes; the placeholder is filled in when
+        // the package is bumped.
+        let mut content = if guide.exists {
+            std::fs::read_to_string(&guide.path)
+                .with_context(|| format!("Could not read {}", guide.path.display()))?
+        } else {
+            format!("# Migration Guide from {} to {PLACEHOLDER}\n", guide.from)
         };
 
-        // Patch releases don't have migration guides; skip them.
-        if pkg.bump.base == Some(Version::Patch) {
-            continue;
-        }
-
-        // The active migration guide is named after the current major.minor version
-        // (zeroed patch). It was created by `post_release` after the previous release.
-        let v = &pkg.current_version;
-        let migration_file = format!("MIGRATING-{}.{}.0.md", v.major, v.minor);
-        let migration_path = workspace.join(crate_name).join(&migration_file);
-        let migration_path = crate::windows_safe_path(&migration_path);
-
-        if !migration_path.exists() {
-            log::warn!("Migration guide {migration_file} not found for {crate_name}; skipping.");
-            continue;
-        }
-
-        let mut content = std::fs::read_to_string(&migration_path)
-            .with_context(|| format!("Could not read {}", migration_path.display()))?;
-
         // Append each entry's guide text under its area heading.
-        for (area, _pr, guide) in entries {
+        for (area, _pr, text) in entries {
             if !content.ends_with('\n') {
                 content.push('\n');
             }
@@ -1163,15 +1204,13 @@ pub(super) fn write_changelog_draft(
             if let Some(area) = area {
                 content.push_str(&format!("## {area}\n\n"));
             }
-            content.push_str(guide.trim_end());
+            content.push_str(text.trim_end());
             content.push('\n');
         }
 
-        if !entries.is_empty() {
-            std::fs::write(&migration_path, &content)
-                .with_context(|| format!("Could not write {}", migration_path.display()))?;
-            modified.push(migration_path);
-        }
+        std::fs::write(&guide.path, &content)
+            .with_context(|| format!("Could not write {}", guide.path.display()))?;
+        modified.push(guide.path.clone());
     }
 
     Ok(modified)
@@ -1750,5 +1789,54 @@ mod tests {
                 .any(|l| l.contains("esp-metadata-generated") && l.contains("3 commits since")),
             "got: {lines:?}"
         );
+    }
+
+    #[test]
+    fn migration_entries_create_a_missing_guide() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ws = workspace.path();
+        for dir in ["esp-hal", "esp-rtos", "esp-rom-sys"] {
+            std::fs::create_dir(ws.join(dir)).unwrap();
+        }
+        let existing = "# Migration Guide from 1.2.0 to {{currentVersion}}\n";
+        std::fs::write(ws.join("esp-hal/MIGRATING-1.2.0.md"), existing).unwrap();
+
+        let plan = Plan {
+            base: "main".to_string(),
+            slug: "test".to_string(),
+            backport: None,
+            packages: vec![
+                planned(Package::EspHal, "1.2.0", VersionBump::minor()),
+                planned(Package::EspRtos, "0.4.1", VersionBump::minor()),
+                planned(Package::EspRomSys, "0.1.5", VersionBump::patch()),
+            ],
+        };
+        let mut harvest = Harvest::default();
+        for crate_name in ["esp-hal", "esp-rtos", "esp-rom-sys"] {
+            harvest.migrations.insert(
+                crate_name.to_string(),
+                vec![(Some("Area".to_string()), 1, "Do this.".to_string())],
+            );
+        }
+
+        let guides = migration_guides(ws, &plan, &harvest);
+        let names: Vec<_> = guides
+            .iter()
+            .map(|g| (g.crate_name.as_str(), g.exists))
+            .collect();
+        // A patch release has no migration guide.
+        assert_eq!(names, [("esp-hal", true), ("esp-rtos", false)]);
+
+        write_changelog_draft(ws, &plan, &harvest, &guides).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(ws.join("esp-hal/MIGRATING-1.2.0.md")).unwrap(),
+            format!("{existing}\n## Area\n\nDo this.\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("esp-rtos/MIGRATING-0.4.0.md")).unwrap(),
+            "# Migration Guide from 0.4.0 to {{currentVersion}}\n\n## Area\n\nDo this.\n"
+        );
+        assert!(!ws.join("esp-rom-sys/MIGRATING-0.1.0.md").exists());
     }
 }
